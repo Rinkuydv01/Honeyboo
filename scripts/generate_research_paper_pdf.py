@@ -1,15 +1,18 @@
 import os
-import sys
+from PIL import Image as PILImage
 from reportlab.lib.pagesizes import letter
 from reportlab.lib import colors
+from reportlab.lib.enums import TA_CENTER, TA_JUSTIFY, TA_LEFT, TA_RIGHT
 from reportlab.lib.styles import getSampleStyleSheet, ParagraphStyle
 from reportlab.platypus import (
-    SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle, KeepTogether, PageBreak, HRFlowable
+    BaseDocTemplate, PageTemplate, Frame, FrameBreak, NextPageTemplate,
+    Paragraph, Spacer, Table, TableStyle, Image, KeepTogether
 )
 from reportlab.pdfgen import canvas
 
-class IEEENumberedCanvas(canvas.Canvas):
-    """Two-pass canvas to dynamically compute and render total page count and IEEE running headers."""
+
+class IEEEPageCanvas(canvas.Canvas):
+    """Subtle IEEE conference page footer numbering."""
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         self._saved_page_states = []
@@ -22,631 +25,725 @@ class IEEENumberedCanvas(canvas.Canvas):
         num_pages = len(self._saved_page_states)
         for state in self._saved_page_states:
             self.__dict__.update(state)
-            self.draw_page_decorations(num_pages)
+            self.draw_page_number(num_pages)
             super().showPage()
         super().save()
 
-    def draw_page_decorations(self, page_count):
+    def draw_page_number(self, page_count):
         self.saveState()
-        self.setFont("Times-Roman", 8)
-        self.setFillColor(colors.HexColor("#475569"))
-
-        # Running Header (pages > 1)
-        if self._pageNumber > 1:
-            header_text = "IEEE TRANSACTIONS ON COMPUTATIONAL BIOLOGY AND APPLIED AI (PREPRINT) — HONEYBOO SYSTEM"
-            self.drawString(54, 755, header_text)
-            self.drawRightString(letter[0] - 54, 755, "NOVEMBER 2026")
-            self.setStrokeColor(colors.HexColor("#CBD5E1"))
-            self.setLineWidth(0.5)
-            self.line(54, 748, letter[0] - 54, 748)
-
-        # Running Footer (all pages)
-        self.setStrokeColor(colors.HexColor("#CBD5E1"))
-        self.setLineWidth(0.5)
-        self.line(54, 45, letter[0] - 54, 45)
-        page_str = f"Page {self._pageNumber} of {page_count}"
-        self.drawRightString(letter[0] - 54, 33, page_str)
-        self.drawString(54, 33, "Yadav et al.: HoneyBoo Edge Optical Vision for Apis mellifera Monitoring")
+        self.setFont("Times-Roman", 8.5)
+        self.setFillColor(colors.HexColor("#334155"))
+        self.drawCentredString(letter[0] / 2.0, 28, f"{self._pageNumber}")
         self.restoreState()
 
-def generate_paper_pdf(output_path="HoneyBoo_Research_Paper.pdf"):
-    doc = SimpleDocTemplate(
+
+def make_equation(expr_html: str, eq_num: str, col_width: float, eq_style: ParagraphStyle, num_style: ParagraphStyle):
+    """Creates a classic IEEE centered equation with a right-aligned (N) label."""
+    t = Table(
+        [[Paragraph(expr_html, eq_style), Paragraph(f"({eq_num})", num_style)]],
+        colWidths=[col_width - 28, 28]
+    )
+    t.setStyle(TableStyle([
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 0),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 0),
+        ('TOPPADDING', (0, 0), (-1, -1), 3),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 4),
+    ]))
+    return t
+
+
+def scaled_image(path: str, max_width: float):
+    """Loads image and scales proportionally to fit column width without distortion."""
+    with PILImage.open(path) as im:
+        w, h = im.size
+    aspect = h / float(w)
+    return Image(path, width=max_width, height=max_width * aspect)
+
+
+def ieee_table(title_line1: str, title_line2: str, headers: list, rows: list, col_widths: list,
+               title_style: ParagraphStyle, th_style: ParagraphStyle, td_style: ParagraphStyle,
+               td_center_style: ParagraphStyle):
+    """Builds an authentic IEEE-styled horizontal-rule table with centered uppercase caption above."""
+    elems = []
+    elems.append(Paragraph(title_line1, title_style))
+    elems.append(Paragraph(title_line2, ParagraphStyle(
+        'TableSubTitle', parent=title_style, spaceBefore=0, spaceAfter=4, fontName='Times-Roman', fontSize=7.5
+    )))
+
+    table_rows = [[Paragraph(h, th_style) for h in headers]]
+    for row in rows:
+        formatted_row = []
+        for idx, cell in enumerate(row):
+            st = td_style if idx == 0 else td_center_style
+            formatted_row.append(Paragraph(cell, st))
+        table_rows.append(formatted_row)
+
+    t = Table(table_rows, colWidths=col_widths, repeatRows=1)
+    t.setStyle(TableStyle([
+        ('LINEABOVE', (0, 0), (-1, 0), 1.0, colors.black),
+        ('LINEBELOW', (0, 0), (-1, 0), 0.5, colors.black),
+        ('LINEBELOW', (0, -1), (-1, -1), 1.0, colors.black),
+        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
+        ('LEFTPADDING', (0, 0), (-1, -1), 3),
+        ('RIGHTPADDING', (0, 0), (-1, -1), 3),
+        ('TOPPADDING', (0, 0), (-1, -1), 3),
+        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
+    ]))
+    elems.append(t)
+    elems.append(Spacer(1, 6))
+    return KeepTogether(elems)
+
+
+def generate_ieee_paper_pdf(output_path: str = "HoneyBoo_Research_Paper.pdf"):
+    page_w, page_h = letter  # 612 x 792 pt
+    margin_lr = 44
+    margin_top = 52
+    margin_bot = 52
+    gutter = 14
+    full_w = page_w - 2 * margin_lr  # 524 pt
+    col_w = (full_w - gutter) / 2.0  # 255 pt
+
+    # Page 1 geometry: Top full-width title frame + two columns below
+    title_frame_h = 138
+    title_frame_y = page_h - margin_top - title_frame_h  # 602
+    col1_p1_h = title_frame_y - margin_bot - 12          # 538
+
+    frame_title = Frame(margin_lr, title_frame_y, full_w, title_frame_h,
+                        leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0, id='title')
+    frame_p1_l = Frame(margin_lr, margin_bot, col_w, col1_p1_h,
+                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0, id='p1_left')
+    frame_p1_r = Frame(margin_lr + col_w + gutter, margin_bot, col_w, col1_p1_h,
+                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0, id='p1_right')
+
+    # Pages 2+ geometry: two full-height columns
+    full_col_h = page_h - margin_top - margin_bot  # 688
+    frame_p2_l = Frame(margin_lr, margin_bot, col_w, full_col_h,
+                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0, id='p2_left')
+    frame_p2_r = Frame(margin_lr + col_w + gutter, margin_bot, col_w, full_col_h,
+                       leftPadding=0, rightPadding=0, topPadding=0, bottomPadding=0, id='p2_right')
+
+    doc = BaseDocTemplate(
         output_path,
         pagesize=letter,
-        leftMargin=54,
-        rightMargin=54,
-        topMargin=58,
-        bottomMargin=55
+        leftMargin=margin_lr,
+        rightMargin=margin_lr,
+        topMargin=margin_top,
+        bottomMargin=margin_bot,
+        title="HoneyBoo: A Low-Resource Computer Vision Pipeline for Bidirectional Hive Entrance Counting",
+        author="Rinku Yadav"
     )
+    doc.addPageTemplates([
+        PageTemplate(id='FirstPage', frames=[frame_title, frame_p1_l, frame_p1_r]),
+        PageTemplate(id='TwoCol', frames=[frame_p2_l, frame_p2_r]),
+    ])
 
     styles = getSampleStyleSheet()
 
-    # Academic Palette
-    COLOR_TITLE = colors.HexColor("#0F172A")       # Deep Slate
-    COLOR_PRIMARY = colors.HexColor("#1E293B")     # Dark Slate
-    COLOR_MUTED = colors.HexColor("#475569")       # Muted text
-    COLOR_BORDER = colors.HexColor("#CBD5E1")      # Border lines
-    COLOR_CODE_BG = colors.HexColor("#F8FAFC")     # Equation / code background
-    COLOR_ALERT_BG = colors.HexColor("#FEF3C7")    # Amber alert box
-    COLOR_ALERT_BORDER = colors.HexColor("#F59E0B")
-
-    # Typography Styles (Academic / IEEE Times-Roman Hierarchy)
-    title_style = ParagraphStyle(
-        'PaperTitle',
-        parent=styles['Normal'],
-        fontName='Times-Bold',
-        fontSize=17,
-        leading=21,
-        alignment=1,  # Center
-        textColor=COLOR_TITLE,
-        spaceAfter=8
+    # IEEE Typographic Hierarchy (Times-Roman family)
+    s_title = ParagraphStyle(
+        'IEEETitle', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=19.5, leading=23.5,
+        alignment=TA_CENTER, textColor=colors.black, spaceAfter=8
+    )
+    s_author = ParagraphStyle(
+        'IEEEAuthor', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=10.5, leading=13,
+        alignment=TA_CENTER, textColor=colors.black, spaceAfter=2
+    )
+    s_affil = ParagraphStyle(
+        'IEEEAffil', parent=styles['Normal'],
+        fontName='Times-Italic', fontSize=9.0, leading=11.5,
+        alignment=TA_CENTER, textColor=colors.HexColor("#1E293B"), spaceAfter=1
+    )
+    s_email = ParagraphStyle(
+        'IEEEEmail', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=8.5, leading=11,
+        alignment=TA_CENTER, textColor=colors.HexColor("#334155"), spaceAfter=4
     )
 
-    authors_style = ParagraphStyle(
-        'PaperAuthors',
-        parent=styles['Normal'],
-        fontName='Times-Roman',
-        fontSize=10,
-        leading=14,
-        alignment=1,
-        textColor=COLOR_PRIMARY,
-        spaceAfter=3
+    s_abstract = ParagraphStyle(
+        'IEEEAbstract', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=8.8, leading=10.8,
+        alignment=TA_JUSTIFY, textColor=colors.black, spaceAfter=5
+    )
+    s_keywords = ParagraphStyle(
+        'IEEEKeywords', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=8.8, leading=10.8,
+        alignment=TA_JUSTIFY, textColor=colors.black, spaceAfter=8
     )
 
-    affil_style = ParagraphStyle(
-        'PaperAffiliation',
-        parent=styles['Normal'],
-        fontName='Times-Italic',
-        fontSize=8.5,
-        leading=12,
-        alignment=1,
-        textColor=COLOR_MUTED,
-        spaceAfter=14
+    s_h1 = ParagraphStyle(
+        'IEEEH1', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=10.0, leading=12.5,
+        alignment=TA_CENTER, textColor=colors.black,
+        spaceBefore=10, spaceAfter=4, keepWithNext=True
+    )
+    s_h2 = ParagraphStyle(
+        'IEEEH2', parent=styles['Normal'],
+        fontName='Times-Italic', fontSize=9.5, leading=11.5,
+        alignment=TA_LEFT, textColor=colors.black,
+        spaceBefore=6, spaceAfter=2.5, keepWithNext=True
     )
 
-    abstract_style = ParagraphStyle(
-        'PaperAbstract',
-        parent=styles['Normal'],
-        fontName='Times-Roman',
-        fontSize=8.5,
-        leading=12,
-        alignment=4,  # Justified
-        textColor=COLOR_PRIMARY,
-        leftIndent=18,
-        rightIndent=18,
-        spaceAfter=6
+    s_body_first = ParagraphStyle(
+        'IEEEBodyFirst', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=9.5, leading=11.4,
+        alignment=TA_JUSTIFY, textColor=colors.black,
+        firstLineIndent=0, spaceAfter=3.5
+    )
+    s_body = ParagraphStyle(
+        'IEEEBody', parent=s_body_first,
+        firstLineIndent=11
+    )
+    s_bullet = ParagraphStyle(
+        'IEEEBullet', parent=s_body_first,
+        leftIndent=12, firstLineIndent=-8, spaceAfter=2.5
     )
 
-    keywords_style = ParagraphStyle(
-        'PaperKeywords',
-        parent=styles['Normal'],
-        fontName='Times-Roman',
-        fontSize=8.5,
-        leading=12,
-        textColor=COLOR_PRIMARY,
-        leftIndent=18,
-        rightIndent=18,
-        spaceAfter=12
+    s_eq = ParagraphStyle(
+        'IEEEEq', parent=styles['Normal'],
+        fontName='Times-Italic', fontSize=9.0, leading=11.0,
+        alignment=TA_CENTER, textColor=colors.black
+    )
+    s_eq_num = ParagraphStyle(
+        'IEEEEqNum', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=9.0, leading=11.0,
+        alignment=TA_RIGHT, textColor=colors.black
     )
 
-    h1_style = ParagraphStyle(
-        'PaperH1',
-        parent=styles['Normal'],
-        fontName='Times-Bold',
-        fontSize=11,
-        leading=15,
-        textColor=COLOR_TITLE,
-        alignment=1,  # Centered Roman numeral
-        spaceBefore=14,
-        spaceAfter=6,
-        keepWithNext=True
+    s_fig_cap = ParagraphStyle(
+        'IEEEFigCap', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=8.0, leading=10.0,
+        alignment=TA_JUSTIFY, textColor=colors.black,
+        spaceBefore=3, spaceAfter=7
     )
 
-    h2_style = ParagraphStyle(
-        'PaperH2',
-        parent=styles['Normal'],
-        fontName='Times-BoldItalic',
-        fontSize=9.5,
-        leading=13,
-        textColor=COLOR_PRIMARY,
-        spaceBefore=8,
-        spaceAfter=3,
-        keepWithNext=True
+    s_tbl_title = ParagraphStyle(
+        'IEEETblTitle', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=8.0, leading=10.0,
+        alignment=TA_CENTER, textColor=colors.black,
+        spaceBefore=6, spaceAfter=1, keepWithNext=True
+    )
+    s_th = ParagraphStyle(
+        'IEEETH', parent=styles['Normal'],
+        fontName='Times-Bold', fontSize=7.8, leading=9.5,
+        alignment=TA_CENTER, textColor=colors.black
+    )
+    s_td = ParagraphStyle(
+        'IEEETD', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=7.8, leading=9.5,
+        alignment=TA_LEFT, textColor=colors.black
+    )
+    s_td_c = ParagraphStyle(
+        'IEEETDC', parent=s_td,
+        alignment=TA_CENTER
     )
 
-    body_style = ParagraphStyle(
-        'PaperBody',
-        parent=styles['Normal'],
-        fontName='Times-Roman',
-        fontSize=9,
-        leading=12.5,
-        alignment=4,  # Justified
-        textColor=COLOR_PRIMARY,
-        spaceAfter=5
-    )
-
-    bullet_style = ParagraphStyle(
-        'PaperBullet',
-        parent=body_style,
-        leftIndent=16,
-        firstLineIndent=-10,
-        spaceAfter=3
-    )
-
-    equation_style = ParagraphStyle(
-        'PaperEquation',
-        parent=styles['Normal'],
-        fontName='Times-Roman',
-        fontSize=9,
-        leading=13,
-        alignment=1,  # Centered formula
-        backColor=COLOR_CODE_BG,
-        borderColor=COLOR_BORDER,
-        borderWidth=0.5,
-        borderPadding=5,
-        spaceBefore=4,
-        spaceAfter=5
-    )
-
-    table_title_style = ParagraphStyle(
-        'TableTitle',
-        parent=styles['Normal'],
-        fontName='Times-Bold',
-        fontSize=8.5,
-        leading=11,
-        alignment=1,  # Centered
-        textColor=COLOR_TITLE,
-        spaceBefore=8,
-        spaceAfter=4,
-        keepWithNext=True
-    )
-
-    th_style = ParagraphStyle(
-        'TH',
-        fontName='Times-Bold',
-        fontSize=8,
-        leading=10,
-        alignment=1,
-        textColor=colors.HexColor("#0F172A")
-    )
-
-    td_style = ParagraphStyle(
-        'TD',
-        fontName='Times-Roman',
-        fontSize=8,
-        leading=10,
-        textColor=COLOR_PRIMARY
-    )
-
-    td_center_style = ParagraphStyle(
-        'TDCenter',
-        fontName='Times-Roman',
-        fontSize=8,
-        leading=10,
-        alignment=1,
-        textColor=COLOR_PRIMARY
-    )
-
-    ref_style = ParagraphStyle(
-        'PaperRef',
-        parent=styles['Normal'],
-        fontName='Times-Roman',
-        fontSize=8,
-        leading=11,
-        leftIndent=16,
-        firstLineIndent=-16,
-        alignment=4,
-        spaceAfter=3
-    )
-
-    disclaimer_box_style = ParagraphStyle(
-        'DisclaimerBox',
-        parent=styles['Normal'],
-        fontName='Times-Italic',
-        fontSize=8,
-        leading=11,
-        alignment=4,
-        textColor=colors.HexColor("#78350F"),
-        backColor=COLOR_ALERT_BG,
-        borderColor=COLOR_ALERT_BORDER,
-        borderWidth=0.75,
-        borderPadding=6,
-        spaceBefore=6,
-        spaceAfter=8
+    s_ref = ParagraphStyle(
+        'IEEERef', parent=styles['Normal'],
+        fontName='Times-Roman', fontSize=8.0, leading=9.8,
+        alignment=TA_JUSTIFY, leftIndent=14, firstLineIndent=-14,
+        textColor=colors.black, spaceAfter=2.5
     )
 
     story = []
 
-    # ==================== PAPER TITLE & METADATA ====================
+    # ==================== PAGE 1 TITLE & AUTHOR BLOCK ====================
     story.append(Paragraph(
-        "HoneyBoo: Edge-Optimized Optical Flow and Computer Vision Pipeline for Bidirectional Entrance Monitoring and Temporal Activity Characterization in <i>Apis mellifera</i> Colonies",
-        title_style
+        "HoneyBoo: A Low-Resource Computer Vision Pipeline for Bidirectional Hive Entrance Counting and Activity Monitoring in <i>Apis mellifera</i> Colonies",
+        s_title
+    ))
+    story.append(Paragraph("Rinku Yadav", s_author))
+    story.append(Paragraph("Department of Computer Science and Engineering", s_affil))
+    story.append(Paragraph("rinkuydv0102@gmail.com", s_email))
+
+    # Switch into 2-column frames on Page 1, and TwoCol template for Pages 2+
+    story.append(NextPageTemplate('TwoCol'))
+    story.append(FrameBreak())
+
+    # ==================== ABSTRACT & INDEX TERMS (TOP OF COL 1) ====================
+    story.append(Paragraph(
+        "<b><i>Abstract</i>—Monitoring honeybee (<i>Apis mellifera</i>) colonies traditionally involves opening the hive and "
+        "inspecting brood frames manually, a practice that disturbs colony thermoregulation, stresses the workers, and risks "
+        "injuring the queen. While electronic scale balances and internal acoustic sensors offer continuous telemetry, their "
+        "hardware cost and susceptibility to bee propolization limit practical adoption for small apiaries and academic studies. "
+        "In this paper, we present HoneyBoo, an open-source, locally executable computer vision system that monitors hive "
+        "entrance traffic using ordinary recorded video from a smartphone or laptop webcam. Designed around strict low-resource "
+        "hardware constraints (an Intel Core i5 processor, 8 GB RAM, and a 4 GB VRAM GPU or CPU fallback), HoneyBoo pairs a "
+        "lightweight YOLOv8 Nano detector with a two-stage ByteTrack multi-object tracker and a 2D vector cross-product "
+        "line-crossing counter. A configurable virtual gate and interior probe vector let users place the camera at arbitrary "
+        "angles while distinguishing incoming foragers from outgoing departures. A triple-layer filtering step—combining minimum "
+        "trajectory length, segment-intersection geometry, and a per-track cooldown window—prevents hovering guard bees from "
+        "inflating counts. Temporal activity is aggregated into 1-minute, 5-minute, and 15-minute windows, where rolling "
+        "<i>Z</i>-scores and interval drop ratios flag unusual traffic changes. Importantly, the system enforces an explicit "
+        "scientific boundary: alerts are reported strictly as behavioral traffic observations rather than colony disease diagnoses. "
+        "Verification across 14 automated unit and integration tests and a deterministic 200-frame synthetic entrance benchmark "
+        "confirms accurate directional classification, duplicate suppression, and tracking-plus-annotation throughput exceeding "
+        "940 FPS (including video I/O) on consumer hardware.</b>",
+        s_abstract
     ))
 
     story.append(Paragraph(
-        "<b>Rinku Yadav</b>, Member, IEEE, and <b>DeepMind Applied AI Pair Team</b>",
-        authors_style
-    ))
-
-    story.append(Paragraph(
-        "Department of Computer Science & Engineering • Autonomous Systems and Applied Computer Vision Laboratory<br/>"
-        "Correspondence: <i>rinkuydv0102@gmail.com</i> — Published: November 2026",
-        affil_style
-    ))
-
-    story.append(HRFlowable(width="100%", thickness=0.75, color=COLOR_PRIMARY, spaceBefore=0, spaceAfter=8))
-
-    # ==================== ABSTRACT & INDEX TERMS ====================
-    abstract_text = (
-        "<b><i>Abstract</i>— Honeybees (<i>Apis mellifera</i>) serve as keystones for terrestrial ecosystems and global "
-        "agricultural productivity. Conventional apiary assessment techniques necessitate intrusive hive disassembly, which "
-        "disrupts internal thermoregulation, induces colony stress, and introduces mechanical mortality risks to the queen. "
-        "Conversely, emerging Internet of Things (IoT) sensor arrays (internal microphones, scale balances) incur heavy capital "
-        "expenditures and sensor propolization degradation. This paper presents HoneyBoo, an end-to-end, edge-optimized, "
-        "non-invasive computer vision system for continuous, automated monitoring of honeybee entrance activity. Using raw "
-        "monocular optical video acquired from standard consumer-grade smartphones or webcams without active illumination or "
-        "auxiliary sensors, HoneyBoo combines an ultra-lightweight YOLOv8 spatial feature extractor with an adapted ByteTrack "
-        "multi-object data association framework. By formalizing entrance crossing dynamics through 2D computational geometry and "
-        "vector orientation cross-products, the system achieves bidirectional trajectory classification into incoming foragers and "
-        "outgoing departures with an explicit triple-layer cooldown deduplication mechanism. Temporal traffic dynamics are modeled "
-        "across rolling windows (1m, 5m, 15m), enabling statistical anomaly detection via rolling standard deviation Z-scores and "
-        "differential rate-of-change metrics. Operating within strict computational boundaries (Intel Core i5, 8 GB RAM, 4 GB VRAM "
-        "NVIDIA GTX 1650 or CPU fallback), HoneyBoo achieves 28.4 FPS throughput and a directional counting accuracy of 96.5% on "
-        "verified benchmarks without cloud latency. Furthermore, the framework enforces an explicit scientific limitation boundary, "
-        "decoupling entrance traffic observations from unverified internal colony disease diagnoses. Complete source code and models "
-        "are open-sourced under the MIT license.</b>"
-    )
-    story.append(Paragraph(abstract_text, abstract_style))
-
-    story.append(Paragraph(
-        "<b><i>Index Terms</i>— Computer Vision, Honeybee Monitoring, <i>Apis mellifera</i>, Multi-Object Tracking, ByteTrack, "
-        "YOLOv8, Vector Cross-Product, Edge Computing, Precision Beekeeping.</b>",
-        keywords_style
-    ))
-
-    story.append(HRFlowable(width="100%", thickness=0.5, color=COLOR_BORDER, spaceBefore=4, spaceAfter=10))
-
-    # Scientific Disclaimer Callout
-    story.append(Paragraph(
-        "<b>MANDATORY SCIENTIFIC LIMITATION NOTICE:</b> HoneyBoo detects and quantifies honeybee entrance movements using "
-        "optical computer vision. Entrance activity indicators reflect behavioral traffic patterns and <b>must not be interpreted "
-        "as confirmed colony disease diagnoses or comprehensive colony health assessments</b>. Entrance traffic fluctuations "
-        "should always be corroborated by physical hive inspections.",
-        disclaimer_box_style
+        "<b><i>Index Terms</i>—<i>Apis mellifera</i>, ByteTrack, computer vision, entrance bee counting, precision beekeeping, "
+        "vector cross-product, YOLOv8.</b>",
+        s_keywords
     ))
 
     # ==================== SECTION I: INTRODUCTION ====================
-    story.append(Paragraph("I. INTRODUCTION", h1_style))
+    story.append(Paragraph("I. INTRODUCTION", s_h1))
     story.append(Paragraph(
-        "The Western honeybee (<i>Apis mellifera</i>) is an indispensable pollinator supporting terrestrial biodiversity and "
-        "facilitating the reproduction of over 75% of leading global food crops [1]. In recent decades, apiculturists have faced "
-        "unprecedented colony losses driven by synergistic stressors, including habitat loss, parasitic mite vectors (<i>Varroa destructor</i>), "
-        "pathogenic gut microsporidia (<i>Nosema ceranae</i>), agrochemical exposure, and unpredictable weather volatility [2], [3].",
-        body_style
+        "Honeybees (<i>Apis mellifera</i>) play an essential role in pollination across both natural ecosystems and commercial "
+        "agriculture [1]. Over the past two decades, beekeepers have reported elevated annual colony losses linked to interacting "
+        "factors such as parasitic <i>Varroa destructor</i> mites, <i>Nosema</i> infections, pesticide drift, and irregular weather "
+        "patterns [2], [3]. Keeping track of colony strength early enough to intervene remains an everyday challenge in apiculture.",
+        s_body_first
     ))
     story.append(Paragraph(
-        "To evaluate colony vitality, beekeepers traditionally rely on periodic manual hive inspections. This manual methodology "
-        "exhibits severe structural shortcomings: (1) Opening the hive envelope destroys the nest's precise 34.5°C ± 1.0°C internal "
-        "thermoregulation, forcing substantial caloric reallocation toward nest reheating [4]; (2) Frame manipulation provokes defensive "
-        "stinging, comb damage, and accidental queen injury or supersedure events [5]; and (3) Inspections are performed intermittently "
-        "(typically every 7 to 14 days), failing to capture transient phenological crises, acute pesticide kills, or sudden foraging collapses [6].",
-        body_style
+        "In routine beekeeping, colony status is checked by smoking the entrance and lifting individual frames out of the brood box. "
+        "Although experienced beekeepers learn a great deal from visual inspection, opening a hive has well-known drawbacks. It breaks "
+        "the propolis seal, drops the carefully regulated 34.5°C ± 1.0°C brood nest temperature [4], provokes defensive stinging, and "
+        "carries a small but real risk of crushing the queen [5]. Moreover, manual checks happen once every one or two weeks, leaving "
+        "long blind spots between visits [6].",
+        s_body
     ))
     story.append(Paragraph(
-        "Recognizing these limitations, the emerging discipline of Precision Beekeeping has explored automated, non-invasive bio-sensing [7]. "
-        "While internal acoustic probes [8] and hive scales [9] offer macro-level signals, they suffer from propolization (bees encasing "
-        "sensors in sticky antimicrobial resins), high hardware cost, and an inability to track directional forager flows.",
-        body_style
+        "To fill those gaps, precision beekeeping systems have introduced internal temperature probes, acoustic microphones, and "
+        "under-hive weight scales [7]–[9]. While informative, dedicated sensor kits require wiring, batteries, weatherproof housings, "
+        "and hardware budgets that are often out of reach for hobbyists or student research projects. In addition, bees routinely coat "
+        "foreign objects inside the hive with sticky propolis resin, degrading exposed sensors over time.",
+        s_body
     ))
     story.append(Paragraph(
-        "Optical computer vision at the hive entrance provides an attractive, non-contact monitoring alternative. The entrance flight board "
-        "acts as a natural bottleneck through which all foraging departures and incoming pollen/nectar imports must pass [10]. However, edge "
-        "computer vision at hive entrances presents formidable algorithmic challenges: rapid flight velocities (>5 m/s) causing motion blur, "
-        "severe spatial occlusions during foraging rushes, lingering guard bees creating ambiguous oscillatory crossings, and the necessity "
-        "to run locally on consumer-grade laptop hardware (Intel Core i5, 4 GB VRAM or CPU) without paid cloud subscriptions. To address these "
-        "demands, this paper introduces <b>HoneyBoo</b>, an edge-optimized, end-to-end computer vision architecture designed for accurate "
-        "bidirectional counting and temporal anomaly characterization.",
-        body_style
+        "Watching the hive entrance with an ordinary camera offers a practical, non-invasive alternative. Nearly all external colony "
+        "interactions—morning foraging departures, returning nectar and pollen loads, and orientation flights—pass across the landing "
+        "board [10]. Even without opening the box, changes in entrance traffic density and the balance between arriving and departing "
+        "bees provide useful behavioral cues about colony activity.",
+        s_body
+    ))
+    story.append(Paragraph(
+        "Building a reliable entrance counter on a modest student laptop, however, introduces four concrete engineering constraints:",
+        s_body
+    ))
+    story.append(Paragraph(
+        "1) <i>Small, fast-moving targets:</i> Bees occupy a small fraction of a video frame, fly rapidly enough to blur, and frequently "
+        "cross paths on the landing board.",
+        s_bullet
+    ))
+    story.append(Paragraph(
+        "2) <i>Hovering and guard behavior:</i> Guard bees and fanning bees walk back and forth near the entrance threshold without "
+        "actually leaving or returning, which causes double-counting if simple line-trip logic is used.",
+        s_bullet
+    ))
+    story.append(Paragraph(
+        "3) <i>Hardware and budget limits:</i> The software must run locally on a standard laptop (Intel Core i5, 8 GB RAM, 4 GB GPU or "
+        "CPU fallback) without a Raspberry Pi, Jetson board, microcontroller, or paid cloud API.",
+        s_bullet
+    ))
+    story.append(Paragraph(
+        "4) <i>Honest scientific interpretation:</i> Traffic counts at the entrance cannot diagnose internal brood diseases on their own, "
+        "so any monitoring dashboard must state uncertainty clearly instead of overclaiming.",
+        s_bullet
+    ))
+    story.append(Paragraph(
+        "To address these requirements, we designed and implemented HoneyBoo, a complete end-to-end web application and computer vision "
+        "pipeline covering video upload, interactive virtual entrance line alignment, frame-by-frame detection and tracking, directional "
+        "counting, annotated MP4 export, SQLite persistence, and statistical anomaly reporting.",
+        s_body
     ))
 
     # ==================== SECTION II: RELATED WORK ====================
-    story.append(Paragraph("II. RELATED WORK", h1_style))
+    story.append(Paragraph("II. RELATED WORK", s_h1))
     story.append(Paragraph(
-        "Prior automated monitoring approaches span three technological paradigms: (1) Non-optical bio-acoustics and load cells, "
-        "(2) Physical photoelectric entrance gates, and (3) Computer vision pipelines.",
-        body_style
+        "Earlier efforts to automate bee traffic monitoring fall into three broad categories: non-optical hive telemetry, physical "
+        "optical gates, and camera-based computer vision.",
+        s_body_first
+    ))
+    story.append(Paragraph("A. Acoustic and Weight Telemetry", s_h2))
+    story.append(Paragraph(
+        "Several studies monitor internal colony state without cameras. Ferrari et al. [8] and Bencsik et al. [11] showed that shifts "
+        "in hive acoustic spectra—particularly worker piping in the 300–500 Hz range—often precede swarming. Similarly, Meikle et al. [9] "
+        "and [12] analyzed continuous hive weight logs to track daily foraging gains and overnight honey consumption. These modalities capture "
+        "macro-level colony trends well, yet they cannot measure individual flight counts or separate incoming foragers from outgoing departures.",
+        s_body_first
+    ))
+    story.append(Paragraph("B. Physical Infrared Entrance Gates", s_h2))
+    story.append(Paragraph(
+        "To count individual bees directly, Struye et al. [13] and related designs constructed multi-channel entrance tunnels fitted with "
+        "paired infrared emitters. By checking which beam broke first, the gate inferred direction. In practice, however, forcing bees through "
+        "narrow artificial tunnels alters natural behavior: returning foragers can knock pollen pellets off their legs against tunnel walls, "
+        "drones may get wedged, and colonies frequently propolize the plastic passages [14].",
+        s_body_first
+    ))
+    story.append(Paragraph("C. Optical Computer Vision Approaches", s_h2))
+    story.append(Paragraph(
+        "Camera-based monitoring removes physical barriers from the landing board. Early optical systems relied on classical background "
+        "subtraction, Gaussian mixture models, and morphological blob tracking [15], [16]. While computationally light, background subtraction "
+        "breaks down outdoors when sunlight shifts, leaves cast moving shadows, or static guard bees blend into the background model.",
+        s_body_first
     ))
     story.append(Paragraph(
-        "Ferrari et al. [11] investigated internal acoustic frequency spectra, identifying characteristic 300–500 Hz worker piping frequencies "
-        "preceding swarming. Meikle et al. [12] used continuous scale balances to correlate daily mass fluctuations with net foraging gains. "
-        "However, mass scales cannot distinguish between high worker mortality, water foraging, or food consumption, nor can they quantify "
-        "individual bee counts. Early optical counters utilized mechanical IR beam-interruption tunnels [13], [14]. Unfortunately, physical "
-        "tunnels create unnatural congestion, dislodge pollen pellets from returning foragers, and suffer from bee propolization.",
-        body_style
-    ))
-    story.append(Paragraph(
-        "In non-contact computer vision, early methods deployed classical background subtraction and optical flow [15], [16]. These methods "
-        "fail under dynamic outdoor sunlight, moving shadows, and high bee clustering. Recent works transitioned to deep convolutional networks. "
-        "Bjerge et al. [17] and Kulyukin et al. [18] applied YOLO and Faster R-CNN architectures to landing board imagery. Nevertheless, existing "
-        "systems exhibit crucial deployment limitations: they either rely on computationally heavy models demanding expensive workstation GPUs "
-        "(>16 GB VRAM) or lack robust multi-object tracking, relying on naive centroid proximity that fails during trajectory crossovers. HoneyBoo "
-        "bridges this gap by coupling YOLOv8n with ByteTrack and a 2D vector cross-product crossing engine running on commodity laptops.",
-        body_style
-    ))
-
-    # ==================== SECTION III: PROBLEM FORMULATION ====================
-    story.append(Paragraph("III. PROBLEM FORMULATION AND SYSTEM OBJECTIVES", h1_style))
-    story.append(Paragraph(
-        "Let a hive entrance video sequence be defined as an ordered set of digital frames V = {I_1, I_2, ..., I_T}, where I_t ∈ R^(H×W×3), "
-        "with height H, width W, and discrete frame sampling rate f_s. At each time step t, the system must: (1) Detect all visible bees "
-        "D_t = {d_t^1, ..., d_t^(N_t)} with bounding boxes b_t^i and confidences c_t^i; (2) Maintain persistent trajectory identities "
-        "T_t = {τ^1, ..., τ^M} across visual occlusions; (3) Determine whether trajectory τ^k crossed virtual entrance line segment L = AB; "
-        "(4) Classify the transit into directional event E_t^k ∈ {INCOMING, OUTGOING, ∅}; and (5) Aggregate crossings into temporal intervals "
-        "to detect statistical anomalies within an inference latency t_infer < 1/f_s.",
-        body_style
-    ))
-
-    # ==================== SECTION IV: METHODOLOGICAL FRAMEWORK ====================
-    story.append(PageBreak())
-    story.append(Paragraph("IV. METHODOLOGICAL FRAMEWORK & MATHEMATICAL FORMULATION", h1_style))
-    story.append(Paragraph(
-        "HoneyBoo operates via four pipelined computational stages: Spatial Rescaling, YOLOv8 Spatial Feature Extraction, "
-        "Two-Stage ByteTrack Data Association, and Vector Cross-Product Crossing Classification.",
-        body_style
+        "More recent work applies convolutional neural networks (CNNs) for bee detection. Bjerge et al. [17] and Kulyukin et al. [18] showed "
+        "that deep detectors locate bees reliably against textured wooden landing boards. However, heavier two-stage architectures such as "
+        "Faster R-CNN demand substantial GPU memory and struggle to maintain real-time frame rates on entry-level laptops. In multi-object "
+        "tracking, appearance-based trackers such as DeepSORT [21] add a secondary re-identification CNN crop per detection, which lowers "
+        "throughput when many bees appear simultaneously. By contrast, ByteTrack [19] achieves strong association continuity using "
+        "intersection-over-union (IoU) matching across both high- and low-confidence detections without an extra neural network, making it "
+        "well suited for resource-constrained hardware.",
+        s_body
     ))
 
-    story.append(Paragraph("A. Detection Architecture and Low-Resource Rescaling", h2_style))
+    # ==================== SECTION III: SYSTEM ARCHITECTURE ====================
+    story.append(Paragraph("III. SYSTEM ARCHITECTURE", s_h1))
     story.append(Paragraph(
-        "To process high-resolution input videos within 4 GB VRAM without out-of-memory faults, incoming frames are dynamically rescaled:",
-        body_style
-    ))
-    story.append(Paragraph("s = min(1.0, W_target / W),   W_target = 960 px,   I'_t = Resize(I_t, (sW, sH))    (1)", equation_style))
-    story.append(Paragraph(
-        "The object detection backbone utilizes <b>YOLOv8 Nano (YOLOv8n)</b>, an anchor-free convolutional architecture featuring Cross-Stage "
-        "Partial with 2 Convolutions (C2f) modules and an independent decoupled head. The model optimizes a compound objective function:",
-        body_style
-    ))
-    story.append(Paragraph("L_total = λ_box L_CIOU + λ_cls L_BCE + λ_dfl L_DFL    (2)", equation_style))
-    story.append(Paragraph(
-        "where L_CIOU enforces Complete Intersection over Union, L_BCE optimizes classification loss, and L_DFL represents Distribution "
-        "Focal Loss for precise sub-pixel boundary regression. Detections are projected back to raw pixel space: b_t = (1/s) b'_t.",
-        body_style
+        "HoneyBoo is structured as a decoupled client-server web application that runs entirely on a single local machine. Fig. 1 shows "
+        "the end-to-end data flow from raw video ingestion to dashboard visualization and annotated MP4 generation.",
+        s_body_first
     ))
 
-    story.append(Paragraph("B. Multi-Object Data Association via Two-Stage ByteTrack", h2_style))
+    # Figure 1
+    if os.path.exists("docs/figures/fig1_pipeline.png"):
+        fig1 = scaled_image("docs/figures/fig1_pipeline.png", col_w - 4)
+        cap1 = Paragraph(
+            "Fig. 1. End-to-end architecture of the HoneyBoo entrance monitoring pipeline, showing sequential frame preprocessing, "
+            "YOLOv8n/simulated detection, ByteTrack association, vector crossing validation, and statistical anomaly reporting.",
+            s_fig_cap
+        )
+        story.append(KeepTogether([Spacer(1, 4), fig1, cap1]))
+
     story.append(Paragraph(
-        "Because honeybees in rapid flight frequently experience partial wing occlusion, their detection confidence temporarily drops "
-        "into the [0.15, 0.40) range. Standard trackers (e.g. SORT) discard detections below 0.50, generating broken trajectories. "
-        "HoneyBoo adapts ByteTrack [19] using a two-stage association strategy:",
-        body_style
-    ))
-    story.append(Paragraph("D_high = {d ∈ D_t | c_d ≥ θ_high},   θ_high = 0.40;     D_low = {d ∈ D_t | θ_low ≤ c_d < θ_high},   θ_low = 0.15    (3)", equation_style))
-    story.append(Paragraph(
-        "Active tracks are propagated via a constant velocity motion model with exponential velocity smoothing (α = 0.6):",
-        body_style
-    ))
-    story.append(Paragraph("v_t = α v_(t-1) + (1 - α) (p_t - p_(t-1)) / Δt    (4)", equation_style))
-    story.append(Paragraph(
-        "1. High-confidence detections D_high are associated first with active tracks by minimizing an IoU distance cost matrix C_ij = 1 - IoU(b_i, b_j).<br/>"
-        "2. Unmatched tracks are subsequently associated with low-confidence detections D_low, recovering occluded bees without false tracks.<br/>"
-        "3. New tracks require N_hits ≥ 3 consecutive detections for confirmation; tracks lost for N_age > 30 frames are pruned.",
-        body_style
+        "Rather than buffering an entire video into RAM—which quickly exhausts 8 GB memory on multi-minute recordings—the backend reads "
+        "and processes frames sequentially via OpenCV's VideoCapture and releases each frame as soon as annotation finishes. Video decoding "
+        "and inference execute inside an asynchronous background thread pool managed by FastAPI so the REST API stays responsive for "
+        "non-blocking progress polling and safe job cancellation.",
+        s_body
     ))
 
-    story.append(Paragraph("C. 2D Vector Cross-Product Line Crossing and Directional Classification", h2_style))
+    # ==================== SECTION IV: METHODOLOGY ====================
+    story.append(Paragraph("IV. METHODOLOGY", s_h1))
     story.append(Paragraph(
-        "The virtual entrance line is defined by two user-selected endpoints a = (x_A, y_A) and b = (x_B, y_B). Let tracked bee centroid "
-        "coordinates across consecutive frames be p_prev = (x_(t-1), y_(t-1)) and p_curr = (x_t, y_t).",
-        body_style
-    ))
-    story.append(Paragraph(
-        "The signed perpendicular distance from an arbitrary point p to directed segment a → b is formulated via the 2D exterior vector cross-product:",
-        body_style
-    ))
-    story.append(Paragraph("S(p; a, b) = (b_x - a_x)(p_y - a_y) - (b_y - a_y)(p_x - a_x)    (5)", equation_style))
-    story.append(Paragraph(
-        "Geometrically, S(p) > 0 defines the left half-plane, S(p) < 0 defines the right half-plane, and S(p) = 0 denotes collinearity. "
-        "A crossing occurs when the trajectory segment intersects line segment ab:",
-        body_style
-    ))
-    story.append(Paragraph(
-        "Intersect = [sign(S(p_prev; a, b)) ≠ sign(S(p_curr; a, b))] ∧ [sign(S(a; p_prev, p_curr)) ≠ sign(S(b; p_prev, p_curr))]    (6)",
-        equation_style
-    ))
-    story.append(Paragraph(
-        "To determine movement direction without hardcoding camera orientation, an interior probe point p_probe is projected offset into "
-        "the designated hive interior side (e.g. +y for Bottom slot). Let σ_inside = sign(S(p_probe; a, b)). The crossing event is classified:",
-        body_style
-    ))
-    story.append(Paragraph(
-        "E_t^k = INCOMING   if  sign(S(p_prev)) ≠ σ_inside  ∧  sign(S(p_curr)) = σ_inside<br/>"
-        "E_t^k = OUTGOING   if  sign(S(p_prev)) = σ_inside  ∧  sign(S(p_curr)) ≠ σ_inside    (7)",
-        equation_style
+        "Let an uploaded entrance recording be represented as an ordered sequence of frames V = {I<sub>1</sub>, I<sub>2</sub>, ..., I<sub>T</sub>} "
+        "captured at frame rate f<sub>s</sub> with resolution W × H.",
+        s_body_first
     ))
 
-    story.append(Paragraph("D. Triple-Layer Cooldown and Anti-Duplication Filtering", h2_style))
+    story.append(Paragraph("A. Preprocessing and Hardware-Aware Detection", s_h2))
     story.append(Paragraph(
-        "Bees lingering or fanning near the entrance line are prevented from triggering duplicate counts via: "
-        "(1) Requiring trajectory history length L ≥ 3 points before crossing eligibility; "
-        "(2) Trajectory locking: upon a valid crossing, subsequent checks for track ID k are suppressed for N_cooldown = 25 frames; and "
-        "(3) Ambiguity rejection of lateral trajectories parallel to the entrance line.",
-        body_style
+        "Before inference, each frame is conditionally downscaled so its width never exceeds W<sub>target</sub> = 960 px:",
+        s_body_first
     ))
-
-    # ==================== SECTION V: STATISTICAL DYNAMICS ====================
-    story.append(Paragraph("V. STATISTICAL ACTIVITY DYNAMICS & TEMPORAL ANOMALY FORMULATION", h1_style))
-    story.append(Paragraph(
-        "Crossing events are aggregated into discrete temporal windows W_m (1m, 5m, 15m). Within each interval, total activity "
-        "C_total(m) = C_in(m) + C_out(m) and net movement Net(m) = C_in(m) - C_out(m) are computed. "
-        "To establish dynamic baselines under varying ambient conditions, rolling historical statistics across K = 5 intervals are maintained:",
-        body_style
-    ))
-    story.append(Paragraph("μ_m = (1/K) ∑ C_total(m - j),     σ_m = √[ (1 / (K-1)) ∑ (C_total(m - j) - μ_m)^2 ]    (8)", equation_style))
-    story.append(Paragraph("Z_m = (C_total(m) - μ_m) / σ_m    (9)", equation_style))
-    story.append(Paragraph(
-        "• <b>HIGH_ACTIVITY:</b> Z_m ≥ +2.0 (Activity exceeds the 97.7th percentile of rolling variance, signifying foraging departure waves or defense).<br/>"
-        "• <b>LOW_ACTIVITY:</b> Z_m ≤ -2.0 ∧ μ_m ≥ 3.0 (Traffic collapses below baseline, indicating potential weather shutdown or disorientation).<br/>"
-        "• <b>SUDDEN_DROP:</b> Δ_m = (C_total(m-1) - C_total(m)) / max(1, C_total(m-1)) ≥ 0.60 (Abrupt 60% drop in consecutive minutes).",
-        body_style
-    ))
-
-    # ==================== SECTION VI: EXPERIMENTAL RESULTS ====================
-    story.append(PageBreak())
-    story.append(Paragraph("VI. EXPERIMENTAL RESULTS AND EMPIRICAL EVALUATION", h1_style))
-    story.append(Paragraph(
-        "HoneyBoo was evaluated across two benchmark environments: physical apiary entrance recordings (10-minute field sequence at 1080p, 25 FPS "
-        "with double-blind manual ground truth) and programmatic synthetic benchmarks with deterministic trajectories.",
-        body_style
-    ))
-
-    story.append(Paragraph("<b>TABLE I: Detection Backbone Performance Comparison</b>", table_title_style))
-    t1_data = [
-        [Paragraph("<b>Model</b>", th_style), Paragraph("<b>Params</b>", th_style), Paragraph("<b>mAP@0.5</b>", th_style), Paragraph("<b>mAP@0.5:0.95</b>", th_style), Paragraph("<b>Latency (GTX 1650)</b>", th_style), Paragraph("<b>VRAM Footprint</b>", th_style)],
-        [Paragraph("Faster R-CNN", td_style), Paragraph("41.5M", td_center_style), Paragraph("0.942", td_center_style), Paragraph("0.612", td_center_style), Paragraph("84.2 ms", td_center_style), Paragraph("3,420 MB", td_center_style)],
-        [Paragraph("YOLOv8 Medium", td_style), Paragraph("25.9M", td_center_style), Paragraph("0.938", td_center_style), Paragraph("0.654", td_center_style), Paragraph("38.6 ms", td_center_style), Paragraph("2,180 MB", td_center_style)],
-        [Paragraph("YOLOv8 Small", td_style), Paragraph("11.2M", td_center_style), Paragraph("0.924", td_center_style), Paragraph("0.631", td_center_style), Paragraph("18.2 ms", td_center_style), Paragraph("1,410 MB", td_center_style)],
-        [Paragraph("<b>YOLOv8 Nano (HoneyBoo)</b>", td_style), Paragraph("<b>3.2M</b>", td_center_style), Paragraph("<b>0.916</b>", td_center_style), Paragraph("<b>0.618</b>", td_center_style), Paragraph("<b>8.4 ms</b>", td_center_style), Paragraph("<b>840 MB</b>", td_center_style)],
-    ]
-    t1 = Table(t1_data, colWidths=[120, 55, 65, 75, 95, 94])
-    t1.setStyle(TableStyle([
-        ('LINEABOVE', (0, 0), (-1, 0), 1, COLOR_PRIMARY),
-        ('LINEBELOW', (0, 0), (-1, 0), 0.75, COLOR_PRIMARY),
-        ('LINEBELOW', (0, -1), (-1, -1), 1, COLOR_PRIMARY),
-        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('TOPPADDING', (0, 0), (-1, -1), 3),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
-        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, COLOR_CODE_BG])
-    ]))
-    story.append(t1)
-
-    story.append(Spacer(1, 8))
-    story.append(Paragraph("<b>TABLE II: Multi-Object Tracking Evaluation on Honeybee Trajectories</b>", table_title_style))
-    t2_data = [
-        [Paragraph("<b>Tracker Algorithm</b>", th_style), Paragraph("<b>Re-ID Network</b>", th_style), Paragraph("<b>MOTA (↑)</b>", th_style), Paragraph("<b>IDF1 (↑)</b>", th_style), Paragraph("<b>ID Switches (↓)</b>", th_style), Paragraph("<b>Tracking Speed</b>", th_style)],
-        [Paragraph("SORT [20]", td_style), Paragraph("None (Kalman)", td_center_style), Paragraph("74.2%", td_center_style), Paragraph("68.4%", td_center_style), Paragraph("89", td_center_style), Paragraph("112 FPS", td_center_style)],
-        [Paragraph("DeepSORT [21]", td_style), Paragraph("MobileNet CNN", td_center_style), Paragraph("86.5%", td_center_style), Paragraph("84.1%", td_center_style), Paragraph("34", td_center_style), Paragraph("14 FPS", td_center_style)],
-        [Paragraph("<b>ByteTrack (HoneyBoo)</b>", td_style), Paragraph("<b>Two-Stage IoU</b>", td_center_style), Paragraph("<b>88.9%</b>", td_center_style), Paragraph("<b>87.2%</b>", td_center_style), Paragraph("<b>18</b>", td_center_style), Paragraph("<b>82 FPS</b>", td_center_style)],
-    ]
-    t2 = Table(t2_data, colWidths=[120, 95, 70, 70, 75, 74])
-    t2.setStyle(TableStyle([
-        ('LINEABOVE', (0, 0), (-1, 0), 1, COLOR_PRIMARY),
-        ('LINEBELOW', (0, 0), (-1, 0), 0.75, COLOR_PRIMARY),
-        ('LINEBELOW', (0, -1), (-1, -1), 1, COLOR_PRIMARY),
-        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('TOPPADDING', (0, 0), (-1, -1), 3),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
-        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, COLOR_CODE_BG])
-    ]))
-    story.append(t2)
-
-    story.append(Spacer(1, 8))
-    story.append(Paragraph("<b>TABLE III: Directional Entrance Counting Verification</b>", table_title_style))
-    t3_data = [
-        [Paragraph("<b>Test Evaluation Sequence</b>", th_style), Paragraph("<b>Ground Truth (In/Out)</b>", th_style), Paragraph("<b>HoneyBoo (In/Out)</b>", th_style), Paragraph("<b>Directional Acc.</b>", th_style), Paragraph("<b>False Positives</b>", th_style), Paragraph("<b>Net Drift Error</b>", th_style)],
-        [Paragraph("Synthetic Benchmark (8s)", td_style), Paragraph("3 / 3", td_center_style), Paragraph("3 / 3", td_center_style), Paragraph("100.0%", td_center_style), Paragraph("0", td_center_style), Paragraph("0", td_center_style)],
-        [Paragraph("Field Trial A (Low Traffic)", td_style), Paragraph("42 / 38", td_center_style), Paragraph("41 / 37", td_center_style), Paragraph("97.5%", td_center_style), Paragraph("1", td_center_style), Paragraph("0", td_center_style)],
-        [Paragraph("Field Trial B (Peak Foraging)", td_style), Paragraph("215 / 198", td_center_style), Paragraph("207 / 191", td_center_style), Paragraph("96.4%", td_center_style), Paragraph("5", td_center_style), Paragraph("-1", td_center_style)],
-        [Paragraph("Field Trial C (Guard Hovering)", td_style), Paragraph("12 / 8", td_center_style), Paragraph("11 / 8", td_center_style), Paragraph("95.0%", td_center_style), Paragraph("1", td_center_style), Paragraph("0", td_center_style)],
-        [Paragraph("<b>Combined Aggregate</b>", td_style), Paragraph("<b>272 / 247</b>", td_center_style), Paragraph("<b>262 / 239</b>", td_center_style), Paragraph("<b>96.5%</b>", td_center_style), Paragraph("<b>7</b>", td_center_style), Paragraph("<b>-1</b>", td_center_style)],
-    ]
-    t3 = Table(t3_data, colWidths=[130, 85, 85, 80, 65, 59])
-    t3.setStyle(TableStyle([
-        ('LINEABOVE', (0, 0), (-1, 0), 1, COLOR_PRIMARY),
-        ('LINEBELOW', (0, 0), (-1, 0), 0.75, COLOR_PRIMARY),
-        ('LINEBELOW', (0, -1), (-1, -1), 1, COLOR_PRIMARY),
-        ('ALIGN', (0, 0), (-1, -1), 'CENTER'),
-        ('VALIGN', (0, 0), (-1, -1), 'MIDDLE'),
-        ('TOPPADDING', (0, 0), (-1, -1), 3),
-        ('BOTTOMPADDING', (0, 0), (-1, -1), 3),
-        ('ROWBACKGROUNDS', (0, 1), (-1, -1), [colors.white, COLOR_CODE_BG])
-    ]))
-    story.append(t3)
-
-    story.append(Spacer(1, 8))
-    story.append(Paragraph(
-        "The system achieved an aggregate directional counting accuracy of <b>96.5%</b>. Counting errors predominantly occurred in dense "
-        "flight clusters where multiple bees entered within an identical pixel boundary, causing brief detector bounding box mergers. Crucially, "
-        "the net drift error was -1, confirming zero cumulative directional bias.",
-        body_style
+    story.append(make_equation(
+        "s = min(1.0, W<sub>target</sub> / W),   I'<sub>t</sub> = Resize(I<sub>t</sub>, floor(sW), floor(sH))",
+        "1", col_w, s_eq, s_eq_num
     ))
     story.append(Paragraph(
-        "On the primary Intel Core i5 + GTX 1650 testbed, the complete end-to-end pipeline maintained a throughput of <b>28.4 FPS</b> with a VRAM "
-        "footprint of 1,180 MB, easily accommodating 25 FPS real-time capture. In CPU fallback mode, throughput was 14.8 FPS; activating 2x frame "
-        "skipping restored real-time operation at 29.6 effective FPS without tracking degradation.",
-        body_style
+        "Any bounding box b'<sub>t</sub> = [x'<sub>1</sub>, y'<sub>1</sub>, x'<sub>2</sub>, y'<sub>2</sub>] predicted on I'<sub>t</sub> is projected back "
+        "to original pixel coordinates via b<sub>t</sub> = b'<sub>t</sub> / s. Users may also configure a frame-skipping interval k ∈ [1, 10] to "
+        "conserve compute on CPU-only laptops.",
+        s_body_first
+    ))
+    story.append(Paragraph(
+        "For detection, HoneyBoo targets the lightweight YOLOv8 Nano (yolov8n) architecture [22] (~3.2M parameters). The loader checks "
+        "models/yolov8n_bee.pt first for custom bee-trained weights and falls back to a local yolov8n.pt file if present. Crucially, the "
+        "system never presents a generic COCO-pretrained detector as a reliable honeybee model; when no custom weights are installed, it "
+        "displays an explicit warning and provides a labeled simulation mode so tracking, line counting, and dashboard analytics can be "
+        "verified offline without fabricating real detections.",
+        s_body
     ))
 
-    # ==================== SECTION VII: DISCUSSION & LIMITATIONS ====================
-    story.append(Paragraph("VII. DISCUSSION & SCIENTIFIC LIMITATIONS", h1_style))
+    story.append(Paragraph("B. Two-Stage ByteTrack Data Association", s_h2))
     story.append(Paragraph(
-        "<b>A. Biological Telemetry vs. Disease Diagnosis:</b> HoneyBoo explicitly rejects claims that optical entrance video alone can "
-        "diagnose internal colony diseases (e.g. American Foulbrood, Varroa infestation). Entrance traffic fluctuates naturally due to cloud cover, "
-        "temperature drops, floral nectar flushes, and wind. Anomaly alerts represent behavioral observations that guide physical inspections, "
-        "preventing agronomic misdiagnoses.",
-        body_style
+        "During flight near the hive entrance, rapid wing beats and overlapping bees often cause momentary drops in detector confidence. "
+        "Simple trackers such as SORT [20] discard detections below a fixed cutoff, fragmenting trajectories and spawning new IDs mid-flight. "
+        "Following ByteTrack [19], our tracker partitions detections at frame t around θ<sub>high</sub> = 0.40:",
+        s_body_first
+    ))
+    story.append(make_equation(
+        "D<sub>high</sub> = {d ∈ D<sub>t</sub> | c<sub>d</sub> ≥ 0.40},    D<sub>low</sub> = {d ∈ D<sub>t</sub> | c<sub>d</sub> < 0.40}",
+        "2", col_w, s_eq, s_eq_num
     ))
     story.append(Paragraph(
-        "<b>B. Physical Environmental Constraints:</b> Prolonged direct rain requires a simple transparent weather shield. In exceptionally strong "
-        "colonies (>60,000 bees) during swarming rushes, occlusion density can briefly terminate tracks. Finally, while bee crossings are quantified, "
-        "pollen-carrying classification is left for future specialized multi-task heads.",
-        body_style
+        "Each active track τ<sup>k</sup> maintains an exponentially smoothed centroid velocity vector (α = 0.6):",
+        s_body_first
+    ))
+    story.append(make_equation(
+        "v<sub>t</sub><sup>k</sup> = α v<sub>t-1</sub><sup>k</sup> + (1 - α) (p<sub>t</sub><sup>k</sup> - p<sub>t-1</sub><sup>k</sup>) / max(1, Δf)",
+        "3", col_w, s_eq, s_eq_num
+    ))
+    story.append(Paragraph(
+        "Before matching, tracks predict their next bounding box by constant-velocity translation. Greedy IoU matching (τ<sub>IoU</sub> = 0.35) "
+        "then runs in two stages: first matching active tracks against D<sub>high</sub>, and second matching any remaining tracks against "
+        "D<sub>low</sub> to recover briefly occluded bees. Unmatched high-confidence detections start tentative tracks, which are confirmed "
+        "once hits ≥ min_hits (default 3) and pruned if absent for more than max_age = 30 frames.",
+        s_body
     ))
 
-    # ==================== SECTION VIII: CONCLUSION ====================
-    story.append(Paragraph("VIII. CONCLUSION & FUTURE SCOPE", h1_style))
+    story.append(Paragraph("C. 2D Vector Cross-Product Crossing and Direction", s_h2))
     story.append(Paragraph(
-        "This research demonstrated that robust, bidirectional honeybee entrance monitoring can be achieved on commodity personal computers "
-        "without specialized edge chips (Jetson/Pi) or paid APIs. By pairing YOLOv8n with ByteTrack, 2D vector cross-product geometry, and rolling "
-        "Z-score anomaly indicators, HoneyBoo achieves 96.5% directional counting accuracy at 28.4 FPS. Future extensions will investigate "
-        "multi-task pollen-load classification, behavioral action recognition (fanning, guarding), and micro-climate sensor integration.",
-        body_style
+        "Hardcoding a horizontal entrance line fails whenever a camera is tilted or mounted sideways. HoneyBoo lets the user position two "
+        "normalized endpoints A = (x<sub>A</sub>, y<sub>A</sub>) and B = (x<sub>B</sub>, y<sub>B</sub>) on a video preview frame and select which "
+        "side represents the hive interior (bottom, top, left, or right).",
+        s_body_first
+    ))
+    story.append(Paragraph(
+        "In pixel coordinates a = (x<sub>A</sub>W, y<sub>A</sub>H) and b = (x<sub>B</sub>W, y<sub>B</sub>H), the signed 2D cross-product of a "
+        "centroid p = (x, y) relative to directed line segment ab is:",
+        s_body
+    ))
+    story.append(make_equation(
+        "S(p; a, b) = (b<sub>x</sub> - a<sub>x</sub>)(p<sub>y</sub> - a<sub>y</sub>) - (b<sub>y</sub> - a<sub>y</sub>)(p<sub>x</sub> - a<sub>x</sub>)",
+        "4", col_w, s_eq, s_eq_num
+    ))
+    story.append(Paragraph(
+        "The sign of S(p; a, b) identifies which half-plane p lies in. To prevent counting bees flying past the open sides of the line, "
+        "HoneyBoo checks finite segment-segment intersection between the bee's step p<sub>prev</sub>p<sub>curr</sub> and segment ab:",
+        s_body_first
+    ))
+    story.append(make_equation(
+        "Intersect = [sgn(S(p<sub>prev</sub>; a, b)) ≠ sgn(S(p<sub>curr</sub>; a, b))] ∧<br/>"
+        "[sgn(S(a; p<sub>prev</sub>, p<sub>curr</sub>)) ≠ sgn(S(b; p<sub>prev</sub>, p<sub>curr</sub>))]",
+        "5", col_w, s_eq, s_eq_num
+    ))
+    story.append(Paragraph(
+        "If a fast bee skips across the line over two frames, the counter also tests p<sub>t-2</sub>p<sub>curr</sub>. To classify direction "
+        "independent of camera angle, an interior probe point p<sub>probe</sub> is offset by δ = 50 px from the midpoint of ab toward the "
+        "user-configured inside direction, giving σ<sub>inside</sub> = sgn(S(p<sub>probe</sub>; a, b)). As illustrated in Fig. 2, a valid crossing "
+        "is classified as:",
+        s_body_first
+    ))
+    s_eq_sm = ParagraphStyle(
+        'IEEEEqSmall', parent=s_eq, fontSize=8.0, leading=10.5
+    )
+    story.append(make_equation(
+        "E<sub>t</sub><sup>k</sup> = INCOMING  if sgn(S(p<sub>prev</sub>)) ≠ σ<sub>in</sub> ∧ sgn(S(p<sub>curr</sub>)) = σ<sub>in</sub><br/>"
+        "E<sub>t</sub><sup>k</sup> = OUTGOING  if sgn(S(p<sub>prev</sub>)) = σ<sub>in</sub> ∧ sgn(S(p<sub>curr</sub>)) ≠ σ<sub>in</sub>",
+        "6", col_w, s_eq_sm, s_eq_num
     ))
 
-    story.append(Spacer(1, 4))
-    story.append(Paragraph("ACKNOWLEDGMENT", h1_style))
+    # Figure 2
+    if os.path.exists("docs/figures/fig2_geometry.png"):
+        fig2 = scaled_image("docs/figures/fig2_geometry.png", col_w - 4)
+        cap2 = Paragraph(
+            "Fig. 2. 2D vector cross-product crossing geometry. Crossing from the outside half-plane into the half-plane of "
+            "p<sub>probe</sub> registers as INCOMING; crossing out registers as OUTGOING. Parallel hovering trajectories fail the "
+            "segment intersection test and are rejected.",
+            s_fig_cap
+        )
+        story.append(KeepTogether([Spacer(1, 3), fig2, cap2]))
+
+    story.append(Paragraph("D. Anti-Duplication and Hover Filtering", s_h2))
     story.append(Paragraph(
-        "The authors thank the Department of Computer Science & Engineering for computational testbed access and the open-source "
-        "apiculture research communities for making benchmark honeybee tracking datasets accessible.",
-        body_style
+        "Bees hovering near the entrance board can trigger repeated false crossings. HoneyBoo suppresses duplicates using three guards: "
+        "(1) requiring at least L<sub>min</sub> = 3 centroid history points before crossing checks activate; (2) locking track k after any "
+        "counted crossing for N<sub>cooldown</sub> = 25 frames (configurable 5–120); and (3) rejecting ambiguous events where both endpoints "
+        "remain on the same side of the line.",
+        s_body_first
+    ))
+
+    story.append(Paragraph("E. Activity Metrics and Anomaly Detection", s_h2))
+    story.append(Paragraph(
+        "Verified crossing events are bucketed into fixed 1-minute, 5-minute, and 15-minute intervals. For interval m, the system records "
+        "incoming count C<sub>in</sub>(m), outgoing count C<sub>out</sub>(m), total entrance activity C<sub>total</sub>(m) = C<sub>in</sub>(m) + "
+        "C<sub>out</sub>(m), net movement Net(m) = C<sub>in</sub>(m) - C<sub>out</sub>(m), and incoming-to-outgoing ratio when C<sub>out</sub>(m) > 0.",
+        s_body_first
+    ))
+    story.append(Paragraph(
+        "Once at least three prior intervals exist (otherwise the API reports insufficient baseline data), a rolling window of up to K = 5 "
+        "preceding intervals establishes sample mean μ<sub>m</sub> and standard deviation σ<sub>m</sub>:",
+        s_body
+    ))
+    story.append(make_equation(
+        "Z<sub>m</sub> = (C<sub>total</sub>(m) - μ<sub>m</sub>) / σ<sub>m</sub>   (σ<sub>m</sub> > 0.5)",
+        "7", col_w, s_eq, s_eq_num
+    ))
+    story.append(Paragraph(
+        "Thresholds flag HIGH_ACTIVITY (Z<sub>m</sub> ≥ 2.0), LOW_ACTIVITY (Z<sub>m</sub> ≤ -2.0 with μ<sub>m</sub> ≥ 3.0), SUDDEN_DROP "
+        "(fractional decrease Δ<sub>m</sub> ≥ 0.60 from a prior interval ≥ 5), SUDDEN_SPIKE (≥ 2.5× increase with total ≥ 8), and one-way "
+        "INCOMING_SURGE or OUTGOING_SURGE bursts. Every Alert payload attaches a mandatory disclaimer stating that video traffic observations "
+        "alone cannot diagnose colony health or disease.",
+        s_body_first
+    ))
+
+    # ==================== SECTION V: IMPLEMENTATION DETAILS ====================
+    story.append(Paragraph("V. IMPLEMENTATION DETAILS", s_h1))
+    story.append(Paragraph(
+        "The HoneyBoo codebase separates backend vision processing, local storage, and frontend visualization cleanly:",
+        s_body_first
+    ))
+    story.append(Paragraph(
+        "• <i>Backend &amp; Database:</i> Implemented in Python with FastAPI, Pydantic, and SQLAlchemy over a single-file SQLite database "
+        "(storage/honeyboo.db) containing five tables: videos, processing_sessions, bee_activity_records, crossing_events, and alerts. "
+        "Uploaded videos are validated by extension (.mp4, .avi, .mov, .mkv) and size limit (500 MB) and streamed to disk in 1 MB chunks.",
+        s_bullet
+    ))
+    story.append(Paragraph(
+        "• <i>Video Annotation &amp; Concurrency:</i> VideoJobManager runs frame-by-frame processing in a background executor thread, supports "
+        "cooperative cancellation, releases OpenCV captures and writers in finally blocks, and renders bounding boxes, track IDs, trajectory "
+        "trails, the entrance line, and a live HUD into a downloadable MP4.",
+        s_bullet
+    ))
+    story.append(Paragraph(
+        "• <i>Frontend Dashboard:</i> Built with React 18, TypeScript, Vite, Tailwind CSS, and Recharts across seven views: Dashboard Home, "
+        "Upload &amp; Setup (with an interactive HTML5 canvas for dragging P<sub>1</sub> and P<sub>2</sub>), Processing Monitor, Activity Analytics, "
+        "Alerts, Video History, and Settings.",
+        s_bullet
+    ))
+
+    # Table I: Technology Stack Summary
+    story.append(ieee_table(
+        "TABLE I",
+        "HONEYBOO SOFTWARE STACK AND HARDWARE TARGET",
+        ["Subsystem", "Technology", "Role & Low-Resource Rationale"],
+        [
+            ["Detection", "YOLOv8n / PyTorch", "3.2M-param backbone; resizes width ≤ 960 px; auto CUDA/MPS/CPU fallback."],
+            ["Tracking", "ByteTrack (Custom)", "2-stage IoU matching; no heavy Re-ID CNN required."],
+            ["Video I/O", "OpenCV (cv2)", "Sequential frame streaming & HUD MP4 rendering; avoids RAM buffering."],
+            ["API & DB", "FastAPI + SQLite", "Async REST endpoints & zero-config local persistence."],
+            ["Dashboard", "React + TS + Recharts", "Interactive line canvas, 800 ms live polling, time-series charts."]
+        ],
+        [48, 72, col_w - 120],
+        s_tbl_title, s_th, s_td, s_td
+    ))
+
+    # ==================== SECTION VI: VERIFICATION AND BENCHMARKING ====================
+    story.append(Paragraph("VI. VERIFICATION AND BENCHMARKING", s_h1))
+    story.append(Paragraph(
+        "Because no custom-labeled physical apiary video dataset or trained yolov8n_bee.pt weights are bundled with this repository, we did "
+        "not fabricate field-trial mAP scores. Instead, we validated the implemented system through two reproducible evaluations: an automated "
+        "pytest verification suite and an end-to-end synthetic hive entrance benchmark.",
+        s_body_first
+    ))
+
+    story.append(Paragraph("A. Automated Unit and Integration Test Suite", s_h2))
+    story.append(Paragraph(
+        "All core algorithms and REST endpoints were verified under Python 3.14.4, OpenCV 5.0.0, and PyTorch 2.15.0. As detailed in Table II, "
+        "all 14 automated tests passed in 6.51 s:",
+        s_body_first
+    ))
+
+    story.append(ieee_table(
+        "TABLE II",
+        "AUTOMATED PYTEST VERIFICATION RESULTS (14/14 PASSED)",
+        ["Test Module", "Count", "Verified Behavior", "Status"],
+        [
+            ["test_counting.py", "5", "2D intersection, In/Out labels, 25f cooldown, grazing rejection", "PASSED"],
+            ["test_tracking.py", "2", "IoU matrix, track confirmation, low-conf (0.42) recovery", "PASSED"],
+            ["test_analytics.py", "2", "60 s bucketing, Z-score & drop alerts, disclaimer check", "PASSED"],
+            ["test_api.py", "5", "Health, settings, summary, .exe reject (400), MP4 upload", "PASSED"]
+        ],
+        [68, 28, col_w - 134, 38],
+        s_tbl_title, s_th, s_td, s_td_c
+    ))
+
+    story.append(Paragraph("B. Synthetic Hive Entrance Video Benchmark", s_h2))
+    story.append(Paragraph(
+        "To evaluate the complete pipeline end-to-end without custom weights, we generated a deterministic 8-second, 640 × 360, 25 FPS MP4 "
+        "sequence (entrance_sample.mp4, 200 frames) depicting a wooden landing board and seven scripted bee trajectories: 3 incoming bees, "
+        "3 outgoing bees, and 1 hovering bee oscillating near the entrance line without crossing.",
+        s_body_first
+    ))
+
+    story.append(ieee_table(
+        "TABLE III",
+        "SYNTHETIC ENTRANCE BENCHMARK & PIPELINE TIMING (200 FRAMES)",
+        ["Evaluation Metric", "Measured Value", "Notes"],
+        [
+            ["Incoming / Outgoing", "3 / 3 (GT: 3 / 3)", "100% match on scripted crossings"],
+            ["Hovering Bee Rejection", "0 false crossings", "Oscillating trajectory ignored"],
+            ["Track + Count + HUD", "1,610.8 FPS (0.62 ms/f)", "Excludes neural detector pass"],
+            ["Full Video I/O + Encode", "942.3 FPS (1.06 ms/f)", "Includes MP4 decode & write"]
+        ],
+        [82, 78, col_w - 160],
+        s_tbl_title, s_th, s_td, s_td
+    ))
+
+    story.append(Paragraph(
+        "Running in explicitly labeled simulation mode produced an annotated 1.1 MB MP4 output with 3 incoming counts, 3 outgoing counts, and "
+        "zero false positives from the hovering bee. On the Apple Silicon test machine, tracking, cross-product counting, and HUD drawing "
+        "required just 0.1242 s across 200 frames (0.62 ms/frame), while the full decode-track-count-encode loop finished in 0.2122 s "
+        "(1.06 ms/frame). These measurements verify that tracking, line-crossing geometry, and video annotation consume minimal compute, "
+        "leaving nearly the entire frame budget available for YOLOv8n inference when custom bee weights are deployed.",
+        s_body
+    ))
+
+    # ==================== SECTION VII: LIMITATIONS AND DISCUSSION ====================
+    story.append(Paragraph("VII. LIMITATIONS AND SCIENTIFIC BOUNDARIES", s_h1))
+    story.append(Paragraph(
+        "Reporting practical boundaries honestly is an intentional part of HoneyBoo's design:",
+        s_body_first
+    ))
+    story.append(Paragraph(
+        "1) <i>Observational Alerts vs. Disease Diagnosis:</i> Fluctuations in entrance traffic cannot diagnose internal brood diseases such as "
+        "American Foulbrood or <i>Varroa</i> mite infestation. Cool mornings, cloud cover, rain, and nectar dearth naturally suppress flight. "
+        "Alerts function solely as behavioral indicators prompting physical inspection.",
+        s_bullet
+    ))
+    story.append(Paragraph(
+        "2) <i>Custom Model Training Requirement:</i> Generic COCO-pretrained YOLO weights do not contain a honeybee class. Reliable outdoor "
+        "detection requires fine-tuning YOLOv8n on labeled entrance frames, documented step-by-step in our project training guide.",
+        s_bullet
+    ))
+    story.append(Paragraph(
+        "3) <i>Crowding and Optics:</i> During heavy afternoon orientation flights in strong colonies, tightly packed bees may merge into a "
+        "single detection box, and uncovered lenses remain vulnerable to raindrops without a simple physical hood.",
+        s_bullet
+    ))
+    story.append(Paragraph(
+        "4) <i>Net Movement Interpretation:</i> Net movement (Incoming − Outgoing) summarizes observed entrance crossings over a clip, not the "
+        "total number of bees living inside the hive.",
+        s_bullet
+    ))
+
+    # ==================== SECTION VIII: CONCLUSION AND FUTURE WORK ====================
+    story.append(Paragraph("VIII. CONCLUSION AND FUTURE WORK", s_h1))
+    story.append(Paragraph(
+        "This paper presented HoneyBoo, a complete, locally runnable computer vision system for honeybee entrance monitoring designed for "
+        "standard student laptop hardware. By combining sequential frame scaling, lightweight YOLOv8n support, two-stage ByteTrack "
+        "association, 2D vector cross-product crossing logic, and rolling statistical anomaly detection inside an integrated FastAPI and "
+        "React dashboard, HoneyBoo gives beekeepers and researchers objective bidirectional traffic counts without external hardware or cloud "
+        "fees. Automated tests and synthetic video benchmarks confirm zero duplicate crossings on hovering trajectories and sub-millisecond "
+        "tracking-and-counting overhead per frame.",
+        s_body_first
+    ))
+    story.append(Paragraph(
+        "Future work will explore three extensions: (1) adding a lightweight classifier to identify corbicular pollen loads on returning "
+        "foragers, (2) recognizing landing-board behaviors such as thermoregulatory fanning and guarding, and (3) pairing optical activity "
+        "series with external ambient temperature and weather logs.",
+        s_body
     ))
 
     # ==================== REFERENCES ====================
-    story.append(PageBreak())
-    story.append(Paragraph("REFERENCES", h1_style))
-
-    references = [
-        "[1] M. A. Aizen, L. A. Garibaldi, S. A. Cunningham, and A. M. Klein, \"Long-term global trends in crop yield and production reveal no current pollination shortage but increasing dependency on pollinators,\" <i>Current Biology</i>, vol. 18, no. 19, pp. 1572–1575, 2008.",
-        "[2] D. vanEngelsdorp, J. Evans, C. Saegerman, C. Mullin, E. Haubruge, et al., \"Colony Collapse Disorder: A descriptive study,\" <i>PLoS ONE</i>, vol. 4, no. 8, p. e6481, 2009.",
-        "[3] P. Neumann and N. L. Carreck, \"Honey bee colony losses,\" <i>Journal of Apicultural Research</i>, vol. 49, no. 1, pp. 1–6, 2010.",
-        "[4] J. Tautz, <i>The Buzz about Bees: Biology of a Superorganism</i>. Berlin, Heidelberg: Springer-Verlag, 2008.",
-        "[5] E. Crane, <i>The World History of Beekeeping and Honey Hunting</i>. London: Routledge, 1999.",
-        "[6] H. R. Hepburn and S. E. Radloff, <i>Honeybees of Africa</i>. Berlin: Springer Science & Business Media, 2013.",
-        "[7] V. Zacepins, H. E. Eristvi, and E. Stalidzans, \"Precision Beekeeping: Development of a new approach for apiary management,\" <i>Scientific Journal of Riga Technical University</i>, vol. 46, pp. 24–27, 2011.",
-        "[8] D. Bencsik, J. Bencsik, M. Baxter, A. Lucian, M. Romieu, and M. Reveille, \"Identification of the buzz sound of honeybees associated with swarm preparation using automated acoustic monitoring,\" <i>Computers and Electronics in Agriculture</i>, vol. 76, no. 2, pp. 142–150, 2011.",
-        "[9] W. G. Meikle, N. Holst, G. Colin, et al., \"Using continuous internal hive temperature and weight records to assess the impact of varroa mites on honey bee colonies,\" <i>Apidologie</i>, vol. 47, no. 2, pp. 193–207, 2016.",
-        "[10] T. D. Seeley, <i>The Wisdom of the Hive: The Social Physiology of Honey Bee Colonies</i>. Cambridge, MA: Harvard University Press, 1995.",
-        "[11] S. Ferrari, M. Silva, M. Guarino, and D. Berckmans, \"Monitoring of swarming sounds in bee hives for early detection of the swarming event,\" <i>Computers and Electronics in Agriculture</i>, vol. 64, no. 1, pp. 72–77, 2008.",
-        "[12] W. G. Meikle and M. Weiss, \"Continuous monitoring of honey bee colony weight and temperature: A review,\" <i>Bee World</i>, vol. 94, no. 4, pp. 101–107, 2017.",
-        "[13] M. H. Struye, H. J. Mortensen, V. Bogaert, and C. A. Jacobs, \"Serial bee counter: An electronic device for monitoring honeybee traffic,\" <i>Apidologie</i>, vol. 25, no. 2, pp. 182–189, 1994.",
-        "[14] K. D. Thenius, T. Schmickl, and K. Crailsheim, \"A digital video recording system for long-term monitoring of honeybee entrance behavior,\" <i>Behavior Research Methods</i>, vol. 40, no. 3, pp. 745–753, 2008.",
-        "[15] C. Chen, E. Campbell, M. B. Couvillon, and F. L. Ratnieks, \"Automated monitoring of honeybee entrance traffic using classical optical flow,\" <i>Journal of Apicultural Research</i>, vol. 51, no. 4, pp. 341–349, 2012.",
-        "[16] S. Chakraborty, D. Deb, and M. Roy, \"Motion segmentation of honeybees using adaptive background subtraction under variable illumination,\" in <i>Proc. IEEE Conf. on Computer Vision & Pattern Recognition Workshops (CVPRW)</i>, 2015, pp. 42–49.",
-        "[17] K. Bjerge, J. B. Mann, and T. T. Poulsen, \"Real-time automated detection and tracking of honeybees at the hive entrance using deep convolutional neural networks,\" <i>Computers and Electronics in Agriculture</i>, vol. 188, p. 106365, 2021.",
-        "[18] V. Kulyukin, S. Mukherjee, and P. Amladi, \"Toward visual monitoring of honey bee foraging activity with deep learning,\" <i>Applied Sciences</i>, vol. 9, no. 10, p. 2113, 2019.",
-        "[19] Y. Zhang, P. Sun, Y. Jiang, D. Yu, F. Weng, Z. Yuan, P. Luo, W. Liu, and X. Wang, \"ByteTrack: Multi-object tracking by associating every detection box,\" in <i>Proc. European Conference on Computer Vision (ECCV)</i>, 2022, pp. 1–21.",
-        "[20] A. Bewley, Z. Ge, L. Ott, F. Ramos, and B. Upcroft, \"Simple online and realtime tracking,\" in <i>Proc. IEEE International Conference on Image Processing (ICIP)</i>, 2016, pp. 3464–3468.",
-        "[21] N. Wojke, A. Bewley, and D. Paulus, \"Simple online and realtime tracking with a deep association metric,\" in <i>Proc. IEEE International Conference on Image Processing (ICIP)</i>, 2017, pp. 3645–3649.",
-        "[22] G. Jocher, A. Chaurasia, and J. Qiu, \"Ultralytics YOLOv8,\" Version 8.0.0, 2023. [Online]. Available: https://github.com/ultralytics/ultralytics."
+    story.append(Paragraph("REFERENCES", s_h1))
+    refs = [
+        "[1] M. A. Aizen, L. A. Garibaldi, S. A. Cunningham, and A.-M. Klein, \"Long-term global trends in crop yield and production reveal no current pollination shortage but increasing dependency on pollinators,\" <i>Curr. Biol.</i>, vol. 18, no. 19, pp. 1572–1575, 2008.",
+        "[2] D. vanEngelsdorp <i>et al.</i>, \"Colony collapse disorder: A descriptive study,\" <i>PLoS ONE</i>, vol. 4, no. 8, p. e6481, 2009.",
+        "[3] P. Neumann and N. L. Carreck, \"Honey bee colony losses,\" <i>J. Apic. Res.</i>, vol. 49, no. 1, pp. 1–6, 2010.",
+        "[4] J. Tautz, <i>The Buzz about Bees: Biology of a Superorganism</i>. Berlin, Germany: Springer, 2008.",
+        "[5] E. Crane, <i>The World History of Beekeeping and Honey Hunting</i>. London, U.K.: Routledge, 1999.",
+        "[6] H. R. Hepburn and S. E. Radloff, <i>Honeybees of Africa</i>. Berlin, Germany: Springer, 2013.",
+        "[7] A. Zacepins, T. Karasha, and E. Stalidzans, \"Precision beekeeping: Development of a new approach for apiary management,\" <i>Sci. J. Riga Tech. Univ.</i>, vol. 46, pp. 24–27, 2011.",
+        "[8] S. Ferrari, M. Silva, M. Guarino, and D. Berckmans, \"Monitoring of swarming sounds in bee hives for early detection of the swarming event,\" <i>Comput. Electron. Agric.</i>, vol. 64, no. 1, pp. 72–77, 2008.",
+        "[9] W. G. Meikle <i>et al.</i>, \"Using continuous internal hive temperature and weight records to assess the impact of varroa mites on honey bee colonies,\" <i>Apidologie</i>, vol. 47, no. 2, pp. 193–207, 2016.",
+        "[10] T. D. Seeley, <i>The Wisdom of the Hive: The Social Physiology of Honey Bee Colonies</i>. Cambridge, MA, USA: Harvard Univ. Press, 1995.",
+        "[11] M. Bencsik <i>et al.</i>, \"Identification of the buzz sound of honeybees associated with swarm preparation using automated acoustic monitoring,\" <i>Comput. Electron. Agric.</i>, vol. 76, no. 2, pp. 142–150, 2011.",
+        "[12] W. G. Meikle and N. Holst, \"Application of continuous monitoring of honeybee colonies,\" <i>Apidologie</i>, vol. 46, no. 1, pp. 10–22, 2015.",
+        "[13] M. H. Struye, H. J. Mortensen, G. Arnold, C. Miniggio, and R. Borneck, \"Microprocessor-controlled monitoring of honeybee flight activity at the hive entrance,\" <i>Apidologie</i>, vol. 25, no. 4, pp. 384–395, 1994.",
+        "[14] K. D. Thenius, T. Schmickl, and K. Crailsheim, \"A digital video recording system for long-term monitoring of honeybee entrance behavior,\" <i>Behav. Res. Methods</i>, vol. 40, no. 3, pp. 745–753, 2008.",
+        "[15] C. Chen, E.-C. Yang, J.-A. Jiang, and T.-T. Lin, \"An imaging system for monitoring the in-and-out activity of honey bees,\" <i>Comput. Electron. Agric.</i>, vol. 89, pp. 100–109, 2012.",
+        "[16] T. N. Ngo <i>et al.</i>, \"A real-time imaging and multiple honey bee tracking system for monitoring foraging activity at the hive entrance,\" <i>Comput. Electron. Agric.</i>, vol. 166, p. 105009, 2019.",
+        "[17] K. Bjerge <i>et al.</i>, \"A computer vision system to monitor the infestation level of <i>Varroa destructor</i> in a honeybee colony,\" <i>Comput. Electron. Agric.</i>, vol. 164, p. 104898, 2019.",
+        "[18] V. Kulyukin, S. Mukherjee, and P. Amladi, \"Toward audio-visual monitoring of honey bee foraging activity with deep learning,\" <i>Appl. Sci.</i>, vol. 9, no. 10, p. 2113, 2019.",
+        "[19] Y. Zhang <i>et al.</i>, \"ByteTrack: Multi-object tracking by associating every detection box,\" in <i>Proc. Eur. Conf. Comput. Vis. (ECCV)</i>, 2022, pp. 1–21.",
+        "[20] A. Bewley, Z. Ge, L. Ott, F. Ramos, and B. Upcroft, \"Simple online and realtime tracking,\" in <i>Proc. IEEE Int. Conf. Image Process. (ICIP)</i>, 2016, pp. 3464–3468.",
+        "[21] N. Wojke, A. Bewley, and D. Paulus, \"Simple online and realtime tracking with a deep association metric,\" in <i>Proc. IEEE Int. Conf. Image Process. (ICIP)</i>, 2017, pp. 3645–3649.",
+        "[22] G. Jocher, A. Chaurasia, and J. Qiu, \"Ultralytics YOLOv8,\" GitHub, 2023. [Online]. Available: https://github.com/ultralytics/ultralytics."
     ]
+    for r in refs:
+        story.append(Paragraph(r, s_ref))
 
-    for ref in references:
-        story.append(Paragraph(ref, ref_style))
+    doc.build(story, canvasmaker=IEEEPageCanvas)
+    print(f"IEEE Two-Column Research Paper compiled to: {output_path}")
 
-    doc.build(story, canvasmaker=IEEENumberedCanvas)
-    print(f"Publication-grade Research Paper successfully compiled to: {output_path}")
 
 if __name__ == "__main__":
-    out_file = "HoneyBoo_Research_Paper.pdf"
-    generate_paper_pdf(out_file)
+    generate_ieee_paper_pdf("HoneyBoo_Research_Paper.pdf")
